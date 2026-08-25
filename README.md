@@ -1,77 +1,131 @@
-# NetXtreme — Live Leaderboard
+# NetXtreme — Live Leaderboard (Supabase + Vercel)
 
-A full working web app for the NetXtreme CCNA Networking Competition:
-a real Node.js backend, a real SQLite database, and a frontend that
-updates live on every screen the moment a judge scores a team.
+This version removes the SQLite database that caused Vercel's
+`attempt to write a readonly database` error.
 
-No npm install needed — it only uses Node's built-in modules
-(`http`, `node:sqlite`), so it runs with a single command.
+The architecture is now:
 
-## What's inside
+Browser → Vercel Node backend → Supabase PostgreSQL
 
-```
-netxtreme-leaderboard/
-  server.js          Backend: REST API + SQLite database + live push (SSE)
-  package.json
-  data/               SQLite database file is created here at first run
-  public/
-    index.html        Page shell
-    styles.css        NetXtreme visual theme
-    app.js            Frontend logic — talks to the backend, listens for live updates
-```
+The browser never receives the Supabase service-role key.
 
-## Requirements
+## 1. Create the Supabase database
 
-- **Node.js 22.5 or newer** (needed for the built-in `node:sqlite` module).
-  Check your version with `node -v`.
+1. Create a Supabase project.
+2. Open **SQL Editor → New query**.
+3. Copy everything from `supabase_schema.sql`.
+4. Run it.
+5. Open **Table Editor** and confirm the `teams` table exists.
 
-## Run it
+## 2. Get Supabase credentials
+
+In your Supabase project, open the project's **Connect/API settings**.
+
+You need:
+- Project URL
+- Secret/service-role key
+
+The service-role key is a SERVER secret. Never put it in `public/app.js`, never use a `VITE_` variable for it, and never commit it to GitHub.
+
+## 3. Local environment
+
+Create a `.env` file in the project root. Use `.env.example` as the template.
+
+Example:
+
+SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
+SUPABASE_SERVICE_ROLE_KEY=YOUR_SECRET_KEY
+HOST_PIN=2468
+HOST_TOKEN_SECRET=put-a-long-random-secret-here
+
+This project uses Node's built-in `fetch`, so no Supabase npm package is required.
+
+## 4. Run locally
+
+Node 22.5+ is recommended.
 
 ```bash
-cd netxtreme-leaderboard
-node server.js
+npm run dev
 ```
 
-You'll see:
+Open:
 
-```
-NetXtreme leaderboard running at http://localhost:3000
-Host PIN: 1234  (override with HOST_PIN env var)
-```
+http://localhost:3000
 
-Open `http://localhost:3000` in a browser. That's the whole app — frontend and backend are served from the same process.
+Test:
+- Unlock scoring
+- Add team
+- Edit participants
+- Score round 1/2/3
+- Delete team
+- Reset scores
 
-### Optional settings
+Then check Supabase → Table Editor. The changes should be stored in `teams`.
+
+## 5. Deploy to Vercel
+
+Import the GitHub repository into Vercel.
+
+In Vercel:
+**Project → Settings → Environment Variables**
+
+Add these variables for Production (and Preview/Development if desired):
+
+- `SUPABASE_URL` = your Supabase project URL
+- `SUPABASE_SERVICE_ROLE_KEY` = your Supabase secret/service-role key
+- `HOST_PIN` = a strong event PIN
+- `HOST_TOKEN_SECRET` = a long random secret
+
+Redeploy after saving environment variables.
+
+## 6. Why this fixes the old Vercel error
+
+The old version opened `data/leaderboard.db` with Node SQLite. Vercel's deployed filesystem is not persistent writable storage for this database.
+
+The new version does not open a SQLite file at all. Every write goes to Supabase PostgreSQL.
+
+The frontend refreshes the leaderboard every 2 seconds. This is intentional: an in-memory SSE connection is not reliable across multiple Vercel serverless instances.
+
+## 7. Security
+
+The service-role key is used only by `server.js` on the server.
+
+The host PIN protects all write operations:
+- add team
+- delete team
+- edit participants
+- score rounds
+- reset scores
+
+Change the default PIN before the event.
+
+The host token is stateless and signed, so it remains valid across Vercel serverless invocations for up to 12 hours.
+
+## 8. Git commands after changing the project
 
 ```bash
-PORT=8080 HOST_PIN=2468 node server.js
+git add .
+git commit -m "Fix Vercel database with Supabase"
+git push
 ```
 
-- `PORT` — which port the server listens on (default `3000`)
-- `HOST_PIN` — the PIN judges/hosts use to unlock scoring (default `1234`) — **change this before your event**
+Vercel will deploy the new commit automatically if the repository is connected.
 
-## How it works
+## Rubric
 
-- **Viewer screens** (projector, audience phones) open the same URL and stay in read-only mode — no PIN needed. They receive score and rank updates automatically over a live connection (Server-Sent Events), no page refresh required.
-- **Host device**: click "Unlock scoring", enter the PIN, and score buttons become active. Only this device can add teams or change scores.
-- **Scoring is checklist-based, not typed numbers.** Each round has fixed judging criteria (see `RUBRIC` in `server.js`) — the host ticks what a team achieved, and the server calculates the round score. Ticking a box saves and broadcasts instantly.
-- **Ranking, podium, and medals are fully automatic** — driven by the total the server computes. There's nothing to manually reorder.
-- **Data persists in a real SQLite database** (`data/leaderboard.db`), so restarting the server does not lose scores. Delete that file to start a fresh event.
+Round 1 — Mystery Makes History:
+- Correct answer: 15
+- Clear reasoning: 10
+- Within time: 5
 
-## Editing the judging rubric
+Round 2 — Packets Make Progress:
+- Correct configuration: 20
+- Full connectivity: 10
+- Within time: 5
+- Documentation best practice: 5
 
-Open `server.js` and edit the `RUBRIC` object near the top — change the round labels, criteria text, or point values freely. The server always recalculates scores from this rubric, so there's no risk of the frontend and backend disagreeing on points.
-
-## Running it for a real event (beyond your laptop)
-
-To have judges and the audience join from their own phones/laptops on the same network:
-
-1. Find your machine's local IP address (e.g. `192.168.1.50`).
-2. Start the server as above.
-3. Share `http://192.168.1.50:3000` with everyone on the same Wi‑Fi.
-
-To make it reachable from outside your local network (e.g. a remote judge), deploy this folder to any Node.js hosting provider that supports Node 22.5+ (e.g. Render, Railway, a VPS) and run `node server.js` there — no database server or extra setup required, since SQLite is just a file.
-
-## Security note
-
-The PIN-based host lock is meant to keep casual viewers from editing scores during a live event — it is not bank-grade security. Don't reuse a sensitive PIN, and change the default before the event.
+Round 3 — Pitch to Prosper:
+- Clear presentation: 10
+- Technical accuracy: 10
+- Q&A: 10
+- Team collaboration: 5

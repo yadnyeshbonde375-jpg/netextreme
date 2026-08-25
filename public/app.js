@@ -364,21 +364,23 @@
   });
 
   // --- Live connection to the backend ---
-  function connect(){
-    var es = new EventSource('/api/stream');
-    es.onopen = function(){ connStatusEl.textContent = 'live'; };
-    es.onmessage = function(ev){
-      var data = JSON.parse(ev.data);
-      state.teams = data.teams;
-      state.rubric = data.rubric;
+  // Vercel can run multiple serverless instances, so an in-memory SSE
+  // connection is not reliable for a shared leaderboard. Polling Supabase
+  // through the backend every 2 seconds keeps every viewer synchronized.
+  async function refresh(){
+    try{
+      var data = await api('/api/teams');
+      state.teams = data.teams || [];
+      state.rubric = data.rubric || {};
       lastUpdatedEl.textContent = fmtTime(data.updatedAt);
+      connStatusEl.textContent = 'live';
       render();
-    };
-    es.onerror = function(){
+    }catch(e){
       connStatusEl.textContent = 'reconnecting…';
-    };
+    }
   }
 
   setUnlockedUI();
-  connect();
+  refresh();
+  setInterval(refresh, 2000);
 })();

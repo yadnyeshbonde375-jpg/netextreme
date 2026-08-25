@@ -2,33 +2,18 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { DatabaseSync } = require('node:sqlite');
 
 const PORT = process.env.PORT || 3000;
 const HOST_PIN = process.env.HOST_PIN || '1234';
-const DATA_DIR = path.join(__dirname, 'data');
-const DB_PATH = path.join(DATA_DIR, 'leaderboard.db');
+const SUPABASE_URL = (process.env.SUPABASE_URL || '').replace(/\/$/, '');
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
+const HOST_TOKEN_SECRET = process.env.HOST_TOKEN_SECRET || HOST_PIN;
 const PUBLIC_DIR = path.join(__dirname, 'public');
 
-fs.mkdirSync(DATA_DIR, { recursive: true });
-const db = new DatabaseSync(DB_PATH);
+if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+  console.warn('WARNING: SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are not configured.');
+}
 
-db.exec(`
-  CREATE TABLE IF NOT EXISTS teams (
-    id TEXT PRIMARY KEY,
-    name TEXT UNIQUE NOT NULL,
-    members TEXT DEFAULT '',
-    r1_score INTEGER DEFAULT 0,
-    r2_score INTEGER DEFAULT 0,
-    r3_score INTEGER DEFAULT 0,
-    r1_checks TEXT DEFAULT '{}',
-    r2_checks TEXT DEFAULT '{}',
-    r3_checks TEXT DEFAULT '{}',
-    created_at TEXT DEFAULT (datetime('now'))
-  );
-`);
-
-// ---- Judging rubric (edit points/criteria here — server is the source of truth) ----
 const RUBRIC = {
   r1: {
     label: 'Round 1 · Mystery Makes History',
@@ -68,74 +53,147 @@ function computeScore(round, checks) {
   return sum;
 }
 
-// ---- Simple host-auth tokens (in-memory; good enough for a single-event tool) ----
-const tokens = new Set();
+// Stateless host tokens work across Vercel serverless invocations.
 function issueToken() {
-  const t = crypto.randomBytes(24).toString('hex');
-  tokens.add(t);
-  return t;
-}
-function isAuthed(req) {
-  const auth = req.headers['authorization'] || '';
-  const token = auth.replace('Bearer ', '').trim();
-  return tokens.has(token);
+  const payload = {
+    exp: Date.now() + 12 * 60 * 60 * 1000
+  };
+  const encoded = Buffer.from(JSON.stringify(payload)).toString('base64url');
+  const sig = crypto.createHmac('sha256', HOST_TOKEN_SECRET).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
 }
 
-// ---- Live push (Server-Sent Events) so every open screen updates instantly ----
-const sseClients = new Set();
-function broadcast() {
-  const payload = `data: ${JSON.stringify(getSnapshot())}\n\n`;
-  for (const res of sseClients) {
-    try { res.write(payload); } catch (e) { sseClients.delete(res); }
+function isAuthed(req) {
+  const auth = req.headers['authorization'] || '';
+  const token = auth.replace(/^Bearer\s+/i, '').trim();
+  const parts = token.split('.');
+  if (parts.length !== 2) return false;
+
+  const [encoded, suppliedSig] = parts;
+  try {
+    const expectedSig = crypto.createHmac('sha256', HOST_TOKEN_SECRET).update(encoded).digest('base64url');
+    const a = Buffer.from(suppliedSig);
+    const b = Buffer.from(expectedSig);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return false;
+
+    const payload = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    return Number(payload.exp) > Date.now();
+  } catch {
+    return false;
   }
 }
 
-function getSnapshot() {
-  const rows = db.prepare('SELECT * FROM teams').all();
-  const teams = rows.map(r => ({
+function supabaseHeaders(extra = {}) {
+  return {
+    apikey: SUPABASE_SERVICE_ROLE_KEY,
+    Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+    'Content-Type': 'application/json',
+    ...extra
+  };
+}
+
+async function supabaseRequest(endpoint, options = {}) {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
+    throw new Error('Supabase is not configured. Add SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY in Vercel Environment Variables.');
+  }
+
+  const response = await fetch(`${SUPABASE_URL}/rest/v1/${endpoint}`, {
+    ...options,
+    headers: supabaseHeaders(options.headers || {})
+  });
+
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+
+  if (!response.ok) {
+    const message = data?.message || data?.hint || data?.details || data?.error || text || `Supabase request failed (${response.status})`;
+    const err = new Error(message);
+    err.status = response.status;
+    throw err;
+  }
+  return data;
+}
+
+function mapTeam(r) {
+  const r1 = Number(r.r1_score) || 0;
+  const r2 = Number(r.r2_score) || 0;
+  const r3 = Number(r.r3_score) || 0;
+  return {
     id: r.id,
     name: r.name,
-    members: r.members,
-    r1: r.r1_score, r2: r.r2_score, r3: r.r3_score,
-    r1_checks: JSON.parse(r.r1_checks || '{}'),
-    r2_checks: JSON.parse(r.r2_checks || '{}'),
-    r3_checks: JSON.parse(r.r3_checks || '{}'),
-    total: r.r1_score + r.r2_score + r.r3_score
-  })).sort((a, b) => b.total - a.total);
+    members: r.members || '',
+    r1,
+    r2,
+    r3,
+    r1_checks: r.r1_checks || {},
+    r2_checks: r.r2_checks || {},
+    r3_checks: r.r3_checks || {},
+    total: r1 + r2 + r3
+  };
+}
+
+async function getSnapshot() {
+  const rows = await supabaseRequest(
+    'teams?select=id,name,members,r1_score,r2_score,r3_score,r1_checks,r2_checks,r3_checks,created_at&order=created_at.asc'
+  );
+  const teams = (rows || []).map(mapTeam).sort((a, b) => {
+    if (b.total !== a.total) return b.total - a.total;
+    return a.name.localeCompare(b.name);
+  });
   return { teams, rubric: RUBRIC, updatedAt: new Date().toISOString() };
 }
 
 function sendJSON(res, status, obj) {
   const body = JSON.stringify(obj);
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) });
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': Buffer.byteLength(body)
+  });
   res.end(body);
 }
 
 function readBody(req) {
   return new Promise((resolve, reject) => {
     let data = '';
-    req.on('data', c => (data += c));
+    req.on('data', c => {
+      data += c;
+      if (data.length > 1024 * 1024) reject(new Error('Request body too large'));
+    });
     req.on('end', () => {
       if (!data) return resolve({});
-      try { resolve(JSON.parse(data)); } catch (e) { reject(e); }
+      try { resolve(JSON.parse(data)); } catch { reject(new Error('Invalid JSON')); }
     });
     req.on('error', reject);
   });
 }
 
 const MIME = {
-  '.html': 'text/html', '.css': 'text/css', '.js': 'application/javascript',
-  '.json': 'application/json', '.svg': 'image/svg+xml'
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml'
 };
 
 function serveStatic(req, res, urlPath) {
   const safePath = path.normalize(urlPath === '/' ? '/index.html' : urlPath);
   const filePath = path.join(PUBLIC_DIR, safePath);
-  if (!filePath.startsWith(PUBLIC_DIR)) { res.writeHead(403); return res.end(); }
+  if (!filePath.startsWith(PUBLIC_DIR)) {
+    res.writeHead(403);
+    return res.end();
+  }
   fs.readFile(filePath, (err, data) => {
-    if (err) { res.writeHead(404); return res.end('Not found'); }
+    if (err) {
+      res.writeHead(404);
+      return res.end('Not found');
+    }
     const ext = path.extname(filePath);
-    res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+    res.writeHead(200, {
+      'Content-Type': MIME[ext] || 'application/octet-stream',
+      'Cache-Control': 'no-store'
+    });
     res.end(data);
   });
 }
@@ -145,25 +203,12 @@ const server = http.createServer(async (req, res) => {
   const p = url.pathname;
 
   try {
-    // --- Live stream ---
-    if (p === '/api/stream' && req.method === 'GET') {
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream',
-        'Cache-Control': 'no-cache',
-        'Connection': 'keep-alive'
-      });
-      res.write(`data: ${JSON.stringify(getSnapshot())}\n\n`);
-      sseClients.add(res);
-      req.on('close', () => sseClients.delete(res));
-      return;
-    }
-
-    // --- Read current state (used on first page load / fallback) ---
+    // Current state. The frontend polls this every 2 seconds.
     if (p === '/api/teams' && req.method === 'GET') {
-      return sendJSON(res, 200, getSnapshot());
+      return sendJSON(res, 200, await getSnapshot());
     }
 
-    // --- Host login ---
+    // Host login.
     if (p === '/api/auth/login' && req.method === 'POST') {
       const body = await readBody(req);
       if (body.pin === HOST_PIN) {
@@ -172,59 +217,87 @@ const server = http.createServer(async (req, res) => {
       return sendJSON(res, 401, { error: 'Incorrect PIN' });
     }
 
-    // --- Add team ---
+    // Add team.
     if (p === '/api/teams' && req.method === 'POST') {
       if (!isAuthed(req)) return sendJSON(res, 401, { error: 'Unauthorized' });
       const body = await readBody(req);
-      const name = (body.name || '').trim();
-      const members = (body.members || '').trim();
+      const name = String(body.name || '').trim();
+      const members = String(body.members || '').trim();
       if (!name) return sendJSON(res, 400, { error: 'Team name required' });
-      const exists = db.prepare('SELECT id FROM teams WHERE lower(name) = lower(?)').get(name);
+
+      const all = await supabaseRequest('teams?select=id,name');
+      const exists = (all || []).some(t => String(t.name).toLowerCase() === name.toLowerCase());
       if (exists) return sendJSON(res, 409, { error: 'Team name already exists' });
+
       const id = 't' + crypto.randomBytes(6).toString('hex');
-      db.prepare('INSERT INTO teams (id, name, members) VALUES (?, ?, ?)').run(id, name, members);
-      broadcast();
+      await supabaseRequest('teams', {
+        method: 'POST',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({ id, name, members })
+      });
       return sendJSON(res, 201, { id });
     }
 
-    // --- Delete team ---
+    // Delete team.
     const teamMatch = p.match(/^\/api\/teams\/([^/]+)$/);
     if (teamMatch && req.method === 'DELETE') {
       if (!isAuthed(req)) return sendJSON(res, 401, { error: 'Unauthorized' });
-      db.prepare('DELETE FROM teams WHERE id = ?').run(teamMatch[1]);
-      broadcast();
+      await supabaseRequest(`teams?id=eq.${encodeURIComponent(teamMatch[1])}`, {
+        method: 'DELETE',
+        headers: { Prefer: 'return=minimal' }
+      });
       return sendJSON(res, 200, { ok: true });
     }
 
-    // --- Update participants ---
+    // Update participants.
     const membersMatch = p.match(/^\/api\/teams\/([^/]+)\/members$/);
     if (membersMatch && req.method === 'PUT') {
       if (!isAuthed(req)) return sendJSON(res, 401, { error: 'Unauthorized' });
       const body = await readBody(req);
-      db.prepare('UPDATE teams SET members = ? WHERE id = ?').run((body.members || '').trim(), membersMatch[1]);
-      broadcast();
+      await supabaseRequest(`teams?id=eq.${encodeURIComponent(membersMatch[1])}`, {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({ members: String(body.members || '').trim() })
+      });
       return sendJSON(res, 200, { ok: true });
     }
 
-    // --- Update round checklist -> server computes the score ---
+    // Update round checklist -> server computes the score.
     const roundMatch = p.match(/^\/api\/teams\/([^/]+)\/round\/(r1|r2|r3)$/);
     if (roundMatch && req.method === 'PUT') {
       if (!isAuthed(req)) return sendJSON(res, 401, { error: 'Unauthorized' });
       const [, id, round] = roundMatch;
       const body = await readBody(req);
-      const checks = body.checks || {};
+      const checks = body.checks && typeof body.checks === 'object' ? body.checks : {};
       const score = computeScore(round, checks);
-      db.prepare(`UPDATE teams SET ${round}_score = ?, ${round}_checks = ? WHERE id = ?`)
-        .run(score, JSON.stringify(checks), id);
-      broadcast();
+
+      await supabaseRequest(`teams?id=eq.${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          [`${round}_score`]: score,
+          [`${round}_checks`]: checks
+        })
+      });
       return sendJSON(res, 200, { score });
     }
 
-    // --- Reset all scores ---
+    // Reset all scores.
     if (p === '/api/reset' && req.method === 'POST') {
       if (!isAuthed(req)) return sendJSON(res, 401, { error: 'Unauthorized' });
-      db.exec(`UPDATE teams SET r1_score=0, r2_score=0, r3_score=0, r1_checks='{}', r2_checks='{}', r3_checks='{}'`);
-      broadcast();
+
+      await supabaseRequest('teams?id=not.is.null', {
+        method: 'PATCH',
+        headers: { Prefer: 'return=minimal' },
+        body: JSON.stringify({
+          r1_score: 0,
+          r2_score: 0,
+          r3_score: 0,
+          r1_checks: {},
+          r2_checks: {},
+          r3_checks: {}
+        })
+      });
       return sendJSON(res, 200, { ok: true });
     }
 
@@ -235,11 +308,13 @@ const server = http.createServer(async (req, res) => {
     return serveStatic(req, res, p);
   } catch (err) {
     console.error(err);
-    return sendJSON(res, 500, { error: 'Server error' });
+    return sendJSON(res, err.status === 401 ? 401 : 500, {
+      error: err.message || 'Server error'
+    });
   }
 });
 
 server.listen(PORT, () => {
   console.log(`NetXtreme leaderboard running at http://localhost:${PORT}`);
-  console.log(`Host PIN: ${HOST_PIN}  (override with HOST_PIN env var)`);
+  console.log('Database: Supabase PostgreSQL');
 });
