@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NetXtreme — Live Leaderboard</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="nx-root" id="nxRoot">
+
+  <div class="nx-shell"><div class="nx-head">
+    <div class="nx-brand">
+      <span class="nx-eyebrow">CCNA Networking Competition</span>
+      <div class="nx-title">NetXtreme</div>
+      <div class="nx-sub">Think &middot; Configure &middot; Conquer — ranking updates automatically as round scores come in</div>
+    </div>
+    <div class="nx-live"><span class="nx-dot"></span>LIVE</div>
+    <div class="nx-head-meta"><div class="nx-stat"><span id="nxTeamCountTop">0</span><small>TEAMS</small></div><div class="nx-stat"><span>3</span><small>ROUNDS</small></div></div>
+  </div>
+
+  <div class="nx-podium" id="nxPodium"></div>
+
+  <div class="nx-controls">
+    <button class="nx-btn primary" id="nxAddTeamBtn">+ Add team</button>
+    <button class="nx-btn" id="nxLockBtn">🔒 Unlock scoring</button>
+    <button class="nx-btn danger" id="nxResetBtn" style="display:none;">Reset all scores</button>
+    <span class="nx-lockstate" id="nxLockState">Viewer mode — scores are read-only</span>
+  </div>
+
+  <div class="nx-tablewrap">
+    <table id="nxTable">
+      <thead>
+        <tr>
+          <th style="width:44px;">Rank</th>
+          <th>Team</th>
+          <th class="center" id="nxR1Head">R1</th>
+          <th class="center" id="nxR2Head">R2</th>
+          <th class="center" id="nxR3Head">R3</th>
+          <th class="center">Total</th>
+          <th class="center" id="nxActionsHead" style="display:none;width:56px;"></th>
+        </tr>
+      </thead>
+      <tbody id="nxTbody"></tbody>
+    </table>
+    <div class="nx-empty-state" id="nxEmptyState" style="display:none;">No teams yet. Add your first team to start the leaderboard.</div>
+  </div>
+
+  <div class="nx-footer">
+    <div class="nx-round-labels">
+      <span>Teams: <b id="nxTeamCount">0</b></span>
+      <span>Connection: <b id="nxConnStatus">connecting…</b></span>
+      <span>Last updated: <b id="nxLastUpdated">—</b></span>
+    </div>
+    <span>One network. Endless possibilities.</span>
+  </div>
+
+</div>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+{
+  "name": "netxtreme-leaderboard",
+  "version": "1.0.0",
+  "description": "Live leaderboard backend + frontend for the NetXtreme CCNA Networking Competition",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  }
+}
